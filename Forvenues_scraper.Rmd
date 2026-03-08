@@ -18,7 +18,7 @@ knitr::opts_chunk$set(message=FALSE, warning=FALSE, knitr.purl.inline = TRUE)
 
 ## Fourvenues page scraper
 
-This project was born from the motivation of helping other youngsters that might be doubtful of which one can be their best option for partying in Madrid, and since there is a webpage ([Fourvenues](https://www.fourvenues.com/es/discotecas-madrid)) that concentrates the sale of tickets of the majority of events and clubs in Madrid, we thought it was the best option for getting our data.
+This project was born from the motivation of helping other youngsters that might be doubtful of which one can be their best option for partying in Madrid, and since there is a webpage ([Fourvenues](https://web.fourvenues.com/es/discotecas-madrid)) that concentrates the sale of tickets of the majority of events and clubs in Madrid, we thought it was the best option for getting our data.
 
 Thus our scraper will be on the page of Forvenues in which every day new events come up allowing people to buy tickets through their webpage. The web has a main page that displays all the options with different dates and times and once you enter into each event types of tickets come up, allowing the user to choose the entry that best suits their interests.
 
@@ -95,31 +95,30 @@ set_config(
 At this point, before reading the page we wanted to create a robust url for the page that works any time the scraper is run, so that it can always work regardless of the date in which this code is executed:
 
 ```{r, eval=FALSE}
-# actual date
-actual_date <- Sys.Date()
-actual_date #We will use the actual date to modify the url
+# Canonical target page (use clean URLs without ad/tracking query parameters)
+forvenues_url_raw <- "https://web.fourvenues.com/es/discotecas-top-de-madrid"
 
-# Extract year and month from the actual_date variable
-year <- substr(actual_date, 1, 4)
-month <- as.integer(substr(actual_date, 6, 7))
+normalize_fourvenues_url <- function(url) {
+  # Keep only scheme + host + path, and normalize to web.fourvenues.com
+  base <- sub("\\?.*$", "", trimws(url))
+  base <- sub("^https?://(www\\.)?fourvenues\\.com", "https://web.fourvenues.com", base)
+  base <- sub("/+$", "", base)
 
+  # Allow only expected listing paths
+  allowed_paths <- c(
+    "/es/discotecas-top-de-madrid",
+    "/es/discotecas-madrid"
+  )
+  path <- sub("^https?://[^/]+", "", base)
+  if (!path %in% allowed_paths) {
+    stop("Invalid Fourvenues listing path. Use /es/discotecas-top-de-madrid or /es/discotecas-madrid")
+  }
 
-#Use this function to transform the date extracted from the forvenues page
-updated_url <- function(year, month) {
-  # Convert month to two digits format (e.g., 1 -> 01, 10 -> 10)
-  month_str <- sprintf("%02d", month)
-  
-  # Construct the URL
-  forvenues_url <- paste0("https://www.fourvenues.com/es/discotecas-madrid/events?date=", year, "-", month_str)
-  
-  return(forvenues_url)
+  base
 }
 
-
-# Call the function to get the URL
-forvenues_url <- updated_url(year, month)
-
-forvenues_url # final URL
+forvenues_url <- normalize_fourvenues_url(forvenues_url_raw)
+forvenues_url
 ```
 
 #### Navigate to the page and read it
@@ -146,74 +145,105 @@ forvenues <- read_html(forvenues_url)
 After the previous steps are completed, we can now select and start cleaning at the same time the info of the Fourvenues page that we want to extract:
 
 ```{r, eval=FALSE}
-# Get the names of each event (valid for any month)
-forvenues |>  
-  xml_find_all("//p[@class='mt-1 sm:mt-3 font-semibold text-xl sm:text-2xl text-black dark:text-white sm:w-full sm:text-clip']") |> 
-  xml_text()
-events <- forvenues |> 
-  xml_find_all("(//div[@class='flex-grow relative p-3']//p)") |>
-  xml_text()
-events <- gsub(".*>(.*)<.*", "\\1", events)
-events <- trimws(gsub("\\\\n", "", events))
-renamed_events <- events
-renamed_events #names of each event displayed
+# Selector fallback helper for DOM changes
+selector_debug <- TRUE
 
-# Get the date of each event
-date <- forvenues |>
-  xml_find_all("(//div[@class='subtitle badge rounded text-xs sm:text-sm bg-secondary text-white p-1 sm:px-2']//h2)")
-date <- gsub("<.*?>", "", date)
-date <- gsub("\\s+", " ", date)
+first_non_empty_xpath <- function(doc, xpaths, label = "unknown", debug = selector_debug) {
+  for (xp in xpaths) {
+    nodes <- tryCatch(xml_find_all(doc, xp), error = function(e) xml2::xml_missing())
+    if (length(nodes) > 0) {
+      if (debug) message(sprintf("[selector] %s matched: %s (n=%s)", label, xp, length(nodes)))
+      attr(nodes, "matched_xpath") <- xp
+      return(nodes)
+    }
+  }
+  if (debug) warning(sprintf("[selector] %s no match for any fallback xpath", label))
+  xml2::xml_find_all(doc, "//__not_found__")
+}
+
+# Match vector length to the number of events
+normalize_len <- function(x, n, fill = NA_character_) {
+  if (n <= 0) return(character())
+  if (length(x) == 0) return(rep(fill, n))
+  if (length(x) < n) return(c(x, rep(fill, n - length(x))))
+  x[seq_len(n)]
+}
+
+# Get the names of each event (fallback selectors)
+event_nodes <- first_non_empty_xpath(forvenues, c(
+  "//p[contains(@class,'font-semibold') and (contains(@class,'text-xl') or contains(@class,'text-2xl'))]",
+  "//a[contains(@href, '/events')]//p",
+  "//article//p[1]"
+), label = "main.events")
+events <- trimws(xml_text(event_nodes))
+events <- events[events != ""]
+renamed_events <- unique(events)
+renamed_events
+
+# Get the date of each event (fallback selectors)
+date_nodes <- first_non_empty_xpath(forvenues, c(
+  "//div[contains(@class,'subtitle') and contains(@class,'badge')]//h2",
+  "//time",
+  "//article//*[contains(text(),'Ene.') or contains(text(),'Feb.') or contains(text(),'Mar.') or contains(text(),'Abr.') or contains(text(),'May.') or contains(text(),'Jun.') or contains(text(),'Jul.') or contains(text(),'Ago.') or contains(text(),'Sep.') or contains(text(),'Oct.') or contains(text(),'Nov.') or contains(text(),'Dic.')]"
+), label = "main.date")
+date <- trimws(gsub("\\s+", " ", xml_text(date_nodes)))
+date <- date[date != ""]
 date
 
-## transform the date with the following functions to dd-mm-yyyy
+## Transform the date with the following functions to dd-mm-yyyy
 month_to_number <- function(month) {
   months <- c("Ene.", "Feb.", "Mar.", "Abr.", "May.", "Jun.", "Jul.", "Ago.", "Sep.", "Oct.", "Nov.", "Dic.")
   month_index <- match(month, months)
   return(sprintf("%02d", month_index))
 }
 
-## Function to convert your date format to desired format
+## Function to convert date format robustly
 convert_date_format <- function(date_str) {
   parts <- strsplit(trimws(date_str), " ")[[1]]
-  day <- sprintf("%02d", as.numeric(gsub("\\D", "", parts[2])))
+  if (length(parts) < 3) return(NA_character_)
+  day_num <- as.numeric(gsub("\\D", "", parts[2]))
+  if (is.na(day_num)) return(NA_character_)
+  day <- sprintf("%02d", day_num)
   month <- month_to_number(parts[3])
+  if (is.na(month)) return(NA_character_)
   year <- as.numeric(format(Sys.Date(), "%Y"))
   return(paste(day, month, year, sep = "-"))
 }
 
-## Apply the function to each date in the list
-formatted_dates <- sapply(date, convert_date_format)
-extracted_dates <- gsub('.*?"(.*?)"', "\\1", formatted_dates)
-
-## Convert extracted dates to a list
-dates_list <- strsplit(extracted_dates, '" "')
-
-first_elements <- sapply(dates_list, function(x) x[1])
-first_elements <- first_elements[first_elements != ""]
-
-## Remove duplicates
-unique_elements <- unique(first_elements)
-
-repeated_dates <- rep(unique_elements, times = table(first_elements))
+# Apply date conversion and align to events
+repeated_dates <- vapply(date, convert_date_format, character(1))
+repeated_dates <- normalize_len(repeated_dates, length(renamed_events))
 repeated_dates
 
 
 
-# Get the hours of each event
-hours <- forvenues |>
-  xml_find_all("(//div[@class='subtitle text-xs sm:text-sm'])")
+# Get the hours of each event (fallback selectors)
+hours_nodes <- first_non_empty_xpath(forvenues, c(
+  "//div[contains(@class,'subtitle') and contains(@class,'text-xs')]",
+  "//time",
+  "//article//*[contains(text(),':')]"
+), label = "main.hours")
+hours <- trimws(xml_text(hours_nodes))
+hours <- hours[hours != ""]
+hours <- normalize_len(hours, length(renamed_events))
 
 ## start hour
-start_h <- gsub(".*>(.*?)<.*>(.*?)<.*", "\\1", hours)
-start_h <- trimws(gsub("\\\\n", "", start_h))
+hour_matches <- str_extract_all(hours, "\\b\\d{1,2}:\\d{2}\\b")
+start_h <- vapply(hour_matches, function(x) if (length(x) >= 1) x[1] else NA_character_, character(1))
 ## end hour
-end_h <- gsub(".*<i.*?>.*?</i>(.*?)\\s*</div>.*", "\\1", hours)
+end_h <- vapply(hour_matches, function(x) if (length(x) >= 2) x[2] else NA_character_, character(1))
+end_h <- ifelse(is.na(end_h), start_h, end_h)
 
 
-# Extract club name/location
-club <- forvenues |>
-  xml_find_all("(//div[@class='mt-1 badge rounded text-xs sm:text-sm bg-blue-200/30 dark:bg-blue-700/30 text-blue-600 dark:text-blue-100/50 p-1 px-2 whitespace-nowrap'])")
-club <- gsub(".*<i.*?>(.*?)\\s*</i>(.*?)\\s*</div>.*", "\\2", club)
+# Extract club name/location (fallback selectors)
+club_nodes <- first_non_empty_xpath(forvenues, c(
+  "//div[contains(@class,'badge') and contains(@class,'blue')]",
+  "//article//p[contains(@class,'text-blue')]",
+  "//article//p[last()]"
+), label = "main.club")
+club <- trimws(xml_text(club_nodes))
+club <- club[club != ""]
+club <- normalize_len(club, length(renamed_events))
 
 ```
 
@@ -231,8 +261,29 @@ driver <- remDr$client
 Also we want to set our csv in which we want our scraped data to be stored. This csv should be in comma-separated-values format and should contain the same variables as the ones defined later in our tibble located inside the loop:
 
 ```{r, eval=FALSE}
-# Remember to change the file path to your own´s
-discotecas <- read_csv2("/.../discotecas_data_harvesting.csv", col_types = cols(start_time = "c", end_time = "c"))
+# Define a writable output path relative to your working directory
+output_csv <- file.path(getwd(), "discotecas_data_harvesting.csv")
+
+# Create an empty tibble if the file does not exist yet
+if (!file.exists(output_csv)) {
+  discotecas <- tibble(
+    event_name = character(),
+    date = character(),
+    start_time = character(),
+    end_time = character(),
+    club_name = character(),
+    entry_name = character(),
+    entry_price = character(),
+    full_date = character(),
+    place = character(),
+    dress_code = character(),
+    address = character(),
+    lat = numeric(),
+    lon = numeric()
+  )
+} else {
+  discotecas <- read_csv(output_csv, col_types = cols(start_time = "c", end_time = "c"))
+}
 
 ```
 
@@ -245,8 +296,8 @@ We have set a sample of 200 events (note [1:200]) which can be removed in case a
 Also! Remember to change the path of the csv again to your own´s in which you have the discotecas csv.
 
 ```{r, eval=FALSE}
-# We start here the Loop
-for (event_index in seq_along(renamed_events)[1:200]) { #We limit it to 200 events but this can be changed/removed
+# We start here the loop (up to 200 events if available)
+for (event_index in head(seq_along(renamed_events), 200)) {
   print(event_index)
   event_name <- renamed_events[event_index]
   print(event_name)
@@ -258,13 +309,38 @@ for (event_index in seq_along(renamed_events)[1:200]) { #We limit it to 200 even
   
   Sys.sleep(3)
   
-  #The path for each event is constructed with the name of the event and the date to avoid repeated results
-  event_xpath <- paste0("//div[contains(@onclick, '", event_name, "') and contains(@onclick, '", date, "')]")
+  xpath_literal <- function(x) {
+    if (!grepl("'", x)) return(paste0("'", x, "'"))
+    paste0("\"", gsub("\"", "", x), "\"")
+  }
+  
+  event_name_xpath <- xpath_literal(event_name)
+  date_xpath <- xpath_literal(date)
+  
+  # Fallback chain for event click targets
+  event_xpath_candidates <- c(
+    paste0("//a[contains(@href, '/events') and contains(normalize-space(.), ", event_name_xpath, ")]"),
+    paste0("//div[contains(@onclick, ", event_name_xpath, ") and contains(@onclick, ", date_xpath, ")]"),
+    paste0("//*[contains(normalize-space(.), ", event_name_xpath, ")]")
+  )
   
   Sys.sleep(4)
   
-  #We tell Selenium to click over the event
-  driver$findElement(value = event_xpath)$clickElement()
+  # Click first valid event target
+  clicked <- FALSE
+  for (event_xpath in event_xpath_candidates) {
+    clicked <- tryCatch({
+      driver$findElement(using = "xpath", value = event_xpath)$clickElement()
+      if (selector_debug) message(sprintf("[selector] event.click matched: %s", event_xpath))
+      TRUE
+    }, error = function(e) FALSE)
+    if (clicked) break
+  }
+  
+  if (!clicked) {
+    warning(paste("Could not click event:", event_name))
+    next
+  }
   
   Sys.sleep(3)
   
@@ -283,75 +359,94 @@ for (event_index in seq_along(renamed_events)[1:200]) { #We limit it to 200 even
   
   Sys.sleep(3)
   
-  # Extract the entry name - (extracts both entries and guest lists)
-  entry_name <-
-    event_page %>%
-    xml_find_all("//div[@class='relative p-3 mt-6 -mx-3
-  bg-opacity-10 sm:rounded  ']//div[@class='text-lg text-primary dark:text-white font-semibold']") %>%
-    xml_text()
-  entry_name <- gsub(".*>(.*?)<.*", "\\1", entry_name)
-  entry_name <- trimws(gsub("\\n", "", entry_name))
+  # Extract the entry name (fallback selectors)
+  entry_name_nodes <- first_non_empty_xpath(event_page, c(
+    "//div[contains(@class,'relative') and contains(@class,'p-3')]//div[contains(@class,'font-semibold') and contains(@class,'text-lg')]",
+    "//section//*[self::h3 or self::h4]",
+    "//*[contains(@class,'ticket') and (self::h3 or self::p)]"
+  ), label = "event.entry_name")
+  entry_name <- trimws(xml_text(entry_name_nodes))
+  entry_name <- entry_name[entry_name != ""]
+  if (length(entry_name) == 0) entry_name <- "General"
   
   Sys.sleep(2)
   
-  # Extract the entry price - (extracts prices for both entries and guest lists)
-  price <- event_page |>
-    xml_find_all("//div[@class='relative p-3 mt-6 -mx-3
-  bg-opacity-10 sm:rounded  ']//div[@class='font-semibold text-lg text-primary dark:text-white whitespace-nowrap px-3']")
-  price <- gsub(".*>(.*?)<.*", "\\1", price)
-  price <- trimws(gsub("\\n", "", price))
+  # Extract the entry price (fallback selectors)
+  price_nodes <- first_non_empty_xpath(event_page, c(
+    "//div[contains(@class,'relative') and contains(@class,'p-3')]//*[contains(text(),'€') or contains(text(),'Gratis')]",
+    "//*[contains(@class,'price') or contains(text(),'€') or contains(text(),'Gratis')]"
+  ), label = "event.price")
+  price <- trimws(xml_text(price_nodes))
+  price <- price[price != ""]
+  price <- normalize_len(price, length(entry_name), fill = "0")
   
   Sys.sleep(2)
   
-  # Scrape date from the event (in a different format)
-  full_date <- event_page |>
-    xml_find_all("(//h2[@class='pb-2 subtitle text-secondary dark:text-white text-sm sm:text-lg'])")
-  full_date <- gsub("\\n", "", full_date)
-  full_date <- gsub(".*>(.*?)<.*", "\\1", full_date)
-  full_date <- trimws(gsub("\\n", "", full_date))
+  # Scrape date from the event
+  full_date_nodes <- first_non_empty_xpath(event_page, c(
+    "//h2[contains(@class,'subtitle') and (contains(@class,'text-sm') or contains(@class,'text-lg'))]",
+    "//time",
+    "//*[contains(text(),'202') and contains(text(),':')]"
+  ), label = "event.full_date")
+  full_date <- trimws(xml_text(full_date_nodes))
+  full_date <- full_date[full_date != ""]
+  if (length(full_date) == 0) full_date <- date
+  full_date <- full_date[1]
   full_date <- rep(full_date, each = length(entry_name))
   
   Sys.sleep(2)
   
-  #Scrape the dress code of each event
-  dress_code <- event_page %>%
-    xml_find_all("//div[@class='mt-1 badge rounded text-sm bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-400 p-1 px-2 bg-opacity-50 dark:bg-opacity-50 mb-1' and i[contains(@class, 'far fa-tshirt pr-1')]]")
-  dress_code <- gsub('.*</i>\\s*([^<]+)\\s*</div>.*', '\\1', dress_code, perl = TRUE)
-  dress_code <- sub('.*\\n(\\S.*)', '\\1', dress_code)
-  dress_code <- trimws(dress_code)
+  # Scrape the dress code
+  dress_nodes <- first_non_empty_xpath(event_page, c(
+    "//div[contains(@class,'badge') and contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'),'dress')]",
+    "//*[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'),'dress code')]"
+  ), label = "event.dress_code")
+  dress_code <- trimws(xml_text(dress_nodes))
+  dress_code <- dress_code[dress_code != ""]
+  if (length(dress_code) == 0) dress_code <- "Unknown"
+  dress_code <- dress_code[1]
   dress_code <- rep(dress_code, each = length(entry_name))
   
   Sys.sleep(2)
   
   # Extract the address of the event
-  full_address <- event_page |>
-    xml_find_all("(//div[@class='text-gray-600 dark:text-gray-400']//p)")
+  full_address <- first_non_empty_xpath(event_page, c(
+    "//div[contains(@class,'text-gray')]//p",
+    "//*[contains(@href, 'maps.google')]/ancestor::*[self::div or self::section]//p",
+    "//address//p | //address"
+  ), label = "event.address")
+  full_address_text <- trimws(xml_text(full_address))
+  full_address_text <- full_address_text[full_address_text != ""]
   
-  name <- gsub('<p class="font-semibold">(.*?)</p>.*', "\\1", full_address)[1]
+  name <- if (length(full_address_text) >= 1) full_address_text[1] else club_name
   name <- rep(name, each = length(entry_name))
   
-  address <- gsub("<p>(.*?)</p>.*", "\\1", full_address)[2]
+  address <- if (length(full_address_text) >= 2) full_address_text[2] else NA_character_
   address <- rep(address, each = length(entry_name))
   
   Sys.sleep(2)
   
-  # Extract the google maps address
-  coordinates <- event_page |>
-    xml_find_all("(//div[@class='text-gray-600 dark:text-gray-400']//div)")
-  
-  coordinates <- gsub(".*query=(.*?)%2C(.*?);.*", "\\1, \\2", coordinates)
-  coordinates
+  # Extract coordinates from any Google Maps link in the page
+  map_link_nodes <- xml_find_all(event_page, "//a[contains(@href,'google.com/maps') or contains(@href,'maps.google')]")
+  if (selector_debug) message(sprintf("[selector] event.map_links matched nodes: %s", length(map_link_nodes)))
+  map_links <- xml_attr(map_link_nodes, "href")
+  map_links <- map_links[!is.na(map_links)]
+  map_links <- unique(map_links)
+  coordinates <- if (length(map_links) > 0) map_links else NA_character_
   
   latitude <- numeric(length(coordinates))
   longitude <- numeric(length(coordinates))
   
   # Loop through each coordinate string and extract latitude and longitude
   for (i in seq_along(coordinates)) {
-    match <- gsub(".*?([0-9.-]+), ([0-9.-]+).*", "\\1", coordinates[i])
-    latitude[i] <- as.numeric(match)
-    
-    match <- gsub(".*?([0-9.-]+), ([0-9.-]+).*", "\\2", coordinates[i])
-    longitude[i] <- as.numeric(match)
+    lat_match <- str_match(coordinates[i], "([0-9]+\\.[0-9]+),(-?[0-9]+\\.[0-9]+)")
+    if (!all(is.na(lat_match))) {
+      latitude[i] <- as.numeric(lat_match[1, 2])
+      longitude[i] <- as.numeric(lat_match[1, 3])
+    } else {
+      latitude[i] <- NA_real_
+      longitude[i] <- NA_real_
+    }
   }
   
   # Keep only the first latitude and longitude
@@ -385,7 +480,7 @@ for (event_index in seq_along(renamed_events)[1:200]) { #We limit it to 200 even
   #Add each new event to the tibble discotecas with the rest of events
   discotecas <- rbind(discotecas, event_tibble)
   #Add each new event to the csv discotecas with the rest of events
-  write_csv(discotecas, "/Users/.../discotecas_data_harvesting.csv")
+  write_csv(discotecas, output_csv)
   
   
   # go back
@@ -414,8 +509,8 @@ Empty results are probably because tickets are not available yet or because the 
 ## Visualise and save the final data
 
 ```{r, eval=FALSE}
-#visualise the final tibble
-view(discotecas)
+# Visualise the final tibble
+View(discotecas)
 
 #Set your working directory to save the final results
 setwd("~/Desktop/.../Final")
@@ -485,12 +580,14 @@ discotecas <- discotecas |>
 
 #Clean the entry_price variable
 discotecas <- discotecas %>% 
-  mutate(entry_price = as.numeric(str_replace(entry_price, "€", "")),
-         entry_price = ifelse(is.na(entry_price), 0, entry_price))
+  mutate(
+    entry_price = as.numeric(str_replace(entry_price, "€", "")),
+    entry_price = ifelse(is.na(entry_price), 0, entry_price)
+  )
 
 #Create a free variable: 
 discotecas <- discotecas |> 
-  mutate(free = if_else(entry_price == "Gratis" | entry_price == "0", TRUE, FALSE))
+  mutate(free = entry_price == 0)
 ```
 
 Now let´s also create a price range and a price average:
@@ -736,7 +833,7 @@ placeid_type <- function(club1, apiKey) {
       params_places <- list(
         place_id = place_id,
         key = apiKey,
-        fields = "type"
+        fields = "types"
       )
 
       response_places <- GET(url_places, query = params_places)
@@ -744,9 +841,9 @@ placeid_type <- function(club1, apiKey) {
       if (http_type(response_places) == "application/json") {
         json_response_places <- content(response_places, as = "parsed")
 
-        if (!is.null(json_response_places$result$type[1])) {
-          place_review <- json_response_places$result$type[1]
-          return(place_review)
+        if (!is.null(json_response_places$result$types[1])) {
+          place_type <- json_response_places$result$types[1]
+          return(place_type)
         }
       }
     }
@@ -995,8 +1092,8 @@ ui <- fluidPage(
     
       # Checkbox for free
       radioButtons("free", "Free Entry:",
-             choices = c("TRUE", "FALSE"),
-             selected = "FALSE"),
+             choices = c("All", "TRUE", "FALSE"),
+             selected = "All"),
 
       # Slider for entry_price
       sliderInput("entry_price", "Select Entry Price:",
@@ -1048,8 +1145,10 @@ server <- function(input, output) {
     filtered <- filtered |>  filter(as.numeric(substr(start_time, 1, 2)) >= input$start_time[1] &
                                       as.numeric(substr(start_time, 1, 2)) <= input$start_time[2])
     
-    # Filter by free
-    filtered <- filtered |> filter(free == input$free)
+    # Filter by free if requested
+    if (input$free != "All") {
+      filtered <- filtered |> filter(free == as.logical(input$free))
+    }
     
     # Filter by entry_price
     filtered <- filtered |> filter(entry_price >= input$entry_price[1] &
